@@ -1,0 +1,11 @@
+#!/bin/sh
+# word 启动器：切到工程根目录后运行 ./word（资源与模组都是相对路径）
+HERE="$(cd "$(dirname "$0")/../../.." && pwd)"
+
+if [ ! -x "$HERE/word" ]; then
+  osascript -e 'display dialog "找不到游戏程序 word。\n请先在工程目录里执行 make 编译。" buttons {"好"} default button 1 with icon caution'
+  exit 1
+fi
+
+cd "$HERE" || exit 1
+exec ./word >>/tmp/word.log 2>&1
