@@ -21,6 +21,7 @@
 
 #include <cmath>
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -41,6 +42,7 @@
 #define MAX_ITEMS   200
 #define MAP_PANEL_W 150.0
 #define SAVE_SLOTS  4        /* 槽 0 = 自动存档，1..3 = 手动槽 */
+#define WORD_VERSION "1.0.0" /* 正式版版本号 */
 
 #define EYE_H       1.68f    /* 眼睛离地高度 */
 #define WATER_Y     (-1.0f)  /* 水面高度（世界单位） */
@@ -1389,15 +1391,22 @@ static void draw_panel_center(const char *title, float w, float h) {
 
 static void draw_title(void) {
   char buf[256];
+  /* 大字标题：双色层叠字——深青投影 + 青色主字，模拟 logo 的立体感 */
+  {
+    const float size = 84.0f;
+    const float x = g.win_w / 2 - r_text_width(size, "Word") * 0.5f;
+    r_text_rgb(x + size * 0.06f, 88 + size * 0.07f, size, "Word", 0.14f, 0.32f, 0.36f, 0);
+    r_text_rgb(x, 88, size, "Word", 0.40f, 0.85f, 0.92f, 0);
+  }
+  r_text_rgb(g.win_w / 2, 186, 16, "v" WORD_VERSION, 0.44f, 0.78f, 0.84f, 1);
   /* 标题下方的彩色分隔线（替代整块底色，避免压住文字） */
-  r_text_rgb(g.win_w / 2, 118, 76, "word", 0.42f, 0.86f, 0.96f, 1);
-  r_fill_rect_rgb(g.win_w / 2 - 120, 202, 240, 3, 0.30f, 0.74f, 0.84f);
-  r_text_rgb(g.win_w / 2, 216, 22, "— 第一人称 · 开放世界 · 模组支持 —", 0.76f, 0.86f, 0.92f, 1);
-  r_text_rgb(g.win_w / 2, 250, 14, "低模由 Blender 生成 · 音效实时合成 · 彩色界面", 0.58f, 0.66f, 0.74f, 1);
+  r_fill_rect_rgb(g.win_w / 2 - 120, 214, 240, 3, 0.30f, 0.74f, 0.84f);
+  r_text_rgb(g.win_w / 2, 228, 22, "— 第一人称 · 开放世界 · 模组支持 —", 0.76f, 0.86f, 0.92f, 1);
+  r_text_rgb(g.win_w / 2, 260, 14, "低模由 Blender 生成 · 音效实时合成 · 彩色界面", 0.58f, 0.66f, 0.74f, 1);
 
   snprintf(buf, sizeof(buf), "已装载 %d 个模组", (int)g.mods.size());
-  r_text_rgb(g.win_w / 2, 288, 15, buf, 0.52f, 0.76f, 0.78f, 1);
-  float my = 312;
+  r_text_rgb(g.win_w / 2, 294, 15, buf, 0.52f, 0.76f, 0.78f, 1);
+  float my = 316;
   for (auto &m : g.mods) {
     snprintf(buf, sizeof(buf), "· %s v%s%s", m.fn_name(),
              m.fn_version ? m.fn_version() : "?", m.enabled ? "" : " (停用)");
@@ -2069,7 +2078,7 @@ int main(int argc, char **argv) {
   wcb.on_scroll     = cb_scroll;
   wcb.on_focus      = cb_focus;
 
-  if (!win_open(1280, 800, "word — 3D 开放世界", &wcb)) {
+  if (!win_open(1280, 800, "word 1.0.0 — 3D 开放世界", &wcb)) {
     printf("无法打开窗口。\n");
     return 1;
   }
