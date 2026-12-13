@@ -21,6 +21,7 @@
 
 #include <cmath>
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -41,6 +42,7 @@
 #define MAX_ITEMS   200
 #define MAP_PANEL_W 150.0
 #define SAVE_SLOTS  4        /* 槽 0 = 自动存档，1..3 = 手动槽 */
+#define WORD_VERSION "1.0.0" /* 正式版版本号 */
 
 #define EYE_H       1.68f    /* 眼睛离地高度 */
 #define WATER_Y     (-1.0f)  /* 水面高度（世界单位） */
@@ -61,10 +63,15 @@ enum {
 
 /* 核心物品类型 */
 enum {
-  I_BERRY = 1,   /* 浆果 */
-  I_STICK = 2,   /* 树枝 */
-  I_STONE = 3,   /* 石头 */
-  I_CUSTOM = 100 /* 模组注册物品 id 从此开始 */
+  I_BERRY = 1,      /* 浆果 */
+  I_STICK = 2,      /* 树枝 */
+  I_STONE = 3,      /* 石头 */
+  I_WOOD = 4,       /* 木头 */
+  I_SAPLING = 5,    /* 树苗 */
+  I_WOOD_SWORD = 6, /* 木剑 */
+  I_STONE_AXE = 7,  /* 石斧 */
+  I_TORCH = 8,      /* 火把 */
+  I_CUSTOM = 100    /* 模组注册物品 id 从此开始 */
 };
 
 /* 核心生物类型 */
@@ -148,6 +155,8 @@ struct Game {
 
   /* 背包 */
   std::unordered_map<int, int> inv;
+  /* 被砍过的树：键 = 格子坐标，值 = 已砍次数（>=3 表示已倒下） */
+  std::unordered_map<long long, int> tree_hits;
 
   /* 模组 */
   std::vector<Mod> mods;
@@ -190,7 +199,7 @@ static int  slot_exists(int slot);
 static int  slot_meta(int slot, char *out, size_t n);
 static int  latest_slot(void);
 static void reload_mods(void);
-static void dump_click(void);
+
 static void set_state(int st);
 static const CreatureDef *creature_def(int kind);
 static const ItemDef *item_def(int kind);
@@ -304,7 +313,12 @@ static double day_light(void) { /* 1=正午 0=午夜 */
   return 0.5 + 0.5 * cos(2.0 * M_PI * g.t / DAY_LEN);
 }
 
-static double brightness(void) { return 0.34 + 0.54 * day_light(); }
+static double brightness(void) {
+  double b = 0.34 + 0.54 * day_light();
+  /* 背包里有火把时，夜里会亮一圈 */
+  if (g.inv[I_TORCH] > 0 && day_light() < 0.5) b += 0.12;
+  return b > 1.0 ? 1.0 : b;
+}
 
 static const char *day_phase(void) {
   double l = day_light();
@@ -598,8 +612,13 @@ static const ItemDef *item_def(int kind) {
     {"浆果", "果", 4, 6},
     {"树枝", "枝", 0, 0},
     {"石头", "石", 0, 0},
+    {"木头", "木", 0, 0},
+    {"树苗", "苗", 0, 0},
+    {"木剑", "剑", 0, 0},
+    {"石斧", "斧", 0, 0},
+    {"火把", "炬", 0, 0},
   };
-  if (kind >= 1 && kind <= 3) return &core[kind];
+  if (kind >= 1 && kind <= 8) return &core[kind];
   int idx = kind - I_CUSTOM;
   if (idx >= 0 && idx < (int)g.items_def.size()) return &g.items_def[idx];
   return &core[0];
@@ -665,6 +684,8 @@ static int item_model(int kind) {
   if (kind == I_BERRY) return MDL_BERRY;
   if (kind == I_STICK) return MDL_STICK;
   if (kind == I_STONE) return MDL_STONE;
+  if (kind == I_WOOD) return MDL_STICK;     /* 木头复用树枝模型 */
+  if (kind == I_SAPLING) return MDL_TREE;   /* 树苗 = 缩小版树 */
   const ItemDef *d = item_def(kind);
   if (strcmp(d->name, "鱼") == 0) return MDL_FISH;
   return MDL_BERRY;
@@ -687,6 +708,8 @@ static int creature_model(int kind) {
 static float item_scale(int kind) {
   if (kind == I_BERRY) return 1.7f;
   if (kind == I_STICK) return 1.2f;
+  if (kind == I_WOOD) return 1.7f;
+  if (kind == I_SAPLING) return 0.16f;
   const ItemDef *d = item_def(kind);
   if (strcmp(d->name, "鱼") == 0) return 1.5f;
   return 1.3f;
@@ -755,6 +778,68 @@ static int count_items_near(double radius) {
   for (auto &it : g.items)
     if (hypot(it.x - g.px, it.z - g.pz) <= radius) n++;
   return n;
+}
+
+/* ============================ 树木 ============================ */
+
+/* 树按格子确定性散布：同一格子永远是同一棵树，砍倒后靠 tree_hits 记住 */
+static long long tree_key(int gx, int gz) {
+  return ((long long)gx << 32) ^ (unsigned int)gz;
+}
+
+static int tree_in_cell(int gx, int gz, double *x, double *z,
+                        float *scale, float *yaw) {
+  uint32_t hh = h2((uint32_t)gx, (uint32_t)gz, g.seed ^ 0x7EE5u);
+  float cx = (gx + 0.5f) * CELL, cz = (gz + 0.5f) * CELL;
+  float hgt = terrain_h(cx, cz);
+  if (hgt < WATER_Y + 0.55f) return 0;
+  float m = moist(cx, cz);
+  int chance = 0;
+  if (hgt < 6.5f) chance = (m > 0.12f) ? 24 : 3;
+  if ((int)(hh % 100) >= chance) return 0;
+  float jx = ((hh >> 8) & 0xFF) / 255.0f * (CELL * 0.6f) + CELL * 0.2f;
+  float jz = ((hh >> 16) & 0xFF) / 255.0f * (CELL * 0.6f) + CELL * 0.2f;
+  if (x) *x = cx - CELL * 0.5f + jx;
+  if (z) *z = cz - CELL * 0.5f + jz;
+  if (scale) *scale = 0.75f + ((hh >> 24) & 0xFF) / 255.0f * 0.30f;
+  if (yaw) *yaw = ((hh >> 4) & 1023) / 1023.0f * 6.2832f;
+  return 1;
+}
+
+static int tree_cut(int gx, int gz) {
+  auto it = g.tree_hits.find(tree_key(gx, gz));
+  return it != g.tree_hits.end() && it->second >= 3;
+}
+
+/* 准星前方最近的树 */
+static int tree_at_crosshair(double maxd, long long *out_key,
+                             double *ox, double *oz) {
+  double fx = sin(g.yaw), fz = -cos(g.yaw);
+  double bd = maxd;
+  int found = 0, best_gx = 0, best_gz = 0;
+  double best_x = 0, best_z = 0;
+  int cx = (int)floor(g.px / CELL), cz = (int)floor(g.pz / CELL);
+  for (int dz = -2; dz <= 2; dz++) {
+    for (int dx = -2; dx <= 2; dx++) {
+      int gx = cx + dx, gz = cz + dz;
+      if (tree_cut(gx, gz)) continue;
+      double x, z;
+      if (!tree_in_cell(gx, gz, &x, &z, nullptr, nullptr)) continue;
+      double ddx = x - g.px, ddz = z - g.pz;
+      double d = hypot(ddx, ddz);
+      if (d > bd || d < 0.001) continue;
+      if ((ddx / d * fx + ddz / d * fz) < 0.40) continue;  /* 必须大致朝向 */
+      bd = d;
+      found = 1;
+      best_gx = gx; best_gz = gz; best_x = x; best_z = z;
+    }
+  }
+  if (found) {
+    if (out_key) *out_key = tree_key(best_gx, best_gz);
+    if (ox) *ox = best_x;
+    if (oz) *oz = best_z;
+  }
+  return found;
 }
 
 /* 周期刷新掉落物：优先在玩家附近补充食物，
@@ -843,7 +928,7 @@ static void spawn_ambient(void) {
 
 /* ============================ 玩家动作 ============================ */
 
-static void pickup_nearby(void) {
+static int pickup_nearby(void) {
   double best = 3.0;
   int bi = -1;
   for (size_t i = 0; i < g.items.size(); i++) {
@@ -856,9 +941,80 @@ static void pickup_nearby(void) {
     add_msg("拾取 %s", id->name);
     audio_sfx(SFX_PICKUP);
     g.items.erase(g.items.begin() + bi);
-  } else {
-    add_msg("附近没有可拾取的东西");
+    return 1;
   }
+  return 0;
+}
+
+/* 砍树掉落：3 木头 + 1 树苗 + 3 树枝，散落在树根附近 */
+static void drop_near(int kind, double x, double z, double spread) {
+  if (g.items.size() >= MAX_ITEMS) return;
+  double a = (rand() / (double)RAND_MAX) * 6.2832;
+  double r = spread * (rand() / (double)RAND_MAX);
+  g.items.push_back({kind, x + cos(a) * r, z + sin(a) * r});
+}
+
+static void chop_tree(void) {
+  long long key;
+  double tx = 0, tz = 0;
+  if (!tree_at_crosshair(4.2, &key, &tx, &tz)) {
+    add_msg("准星前方没有可砍的树（靠近树干再按 E）");
+    return;
+  }
+  if (g.atk_cd > 0) return;
+  g.atk_cd = 0.30;
+  audio_sfx(SFX_HIT);
+  int &hits = g.tree_hits[key];
+  hits++;
+  if (g.inv[I_STONE_AXE] > 0) hits = 3;   /* 石斧一击即倒 */
+  if (hits < 3) {
+    add_msg("砍树中… %d/3（合出石斧可一击）", hits);
+    return;
+  }
+  hits = 3;
+  for (int i = 0; i < 3; i++) drop_near(I_WOOD, tx, tz, 0.9);
+  drop_near(I_SAPLING, tx, tz, 0.5);
+  for (int i = 0; i < 3; i++) drop_near(I_STICK, tx, tz, 1.0);
+  add_msg("树倒下了：木头 ×3、树苗 ×1、树枝 ×3（按 E 拾取）");
+  audio_sfx(SFX_PICKUP);
+}
+
+/* E 键：先拾取脚边物品，没有物品就尝试砍树 */
+static void pickup_or_chop(void) {
+  if (pickup_nearby()) return;
+  chop_tree();
+}
+
+/* ============================ 合成 ============================ */
+
+struct Recipe {
+  const char *name;  /* 产物名 */
+  int out, out_n;    /* 产物与数量 */
+  int a, na;         /* 材料 A */
+  int b, nb;         /* 材料 B（0 表示不需要） */
+  const char *desc;
+};
+
+static const Recipe RECIPES[] = {
+  {"木剑", I_WOOD_SWORD, 1, I_WOOD, 2, I_STICK, 1, "攻击 +15"},
+  {"石斧", I_STONE_AXE,  1, I_STONE, 2, I_STICK, 1, "砍树一击即倒"},
+  {"火把", I_TORCH,      1, I_WOOD, 1, I_STICK, 1, "夜间视野更亮"},
+};
+static const int RECIPE_N = (int)(sizeof(RECIPES) / sizeof(RECIPES[0]));
+
+static int recipe_ok(const Recipe &r) {
+  return g.inv[r.a] >= r.na && (r.b == 0 || g.inv[r.b] >= r.nb);
+}
+
+static void craft(int idx) {
+  if (idx < 0 || idx >= RECIPE_N) return;
+  const Recipe &r = RECIPES[idx];
+  if (!recipe_ok(r)) { add_msg("材料不足，无法合成%s", r.name); return; }
+  g.inv[r.a] -= r.na;
+  if (r.b) g.inv[r.b] -= r.nb;
+  g.inv[r.out] += r.out_n;
+  add_msg("合成 %s ×%d", r.name, r.out_n);
+  audio_sfx(SFX_PICKUP);
 }
 
 static void eat_food(void) {
@@ -874,6 +1030,29 @@ static void eat_food(void) {
     }
   }
   add_msg("背包里没有可吃的东西");
+}
+
+/* 背包面板按格子顺序取物品（与绘制顺序一致） */
+static int inv_kind_at(int idx) {
+  int i = 0;
+  for (auto &kv : g.inv) {
+    if (kv.second <= 0) continue;
+    if (i == idx) return kv.first;
+    i++;
+  }
+  return 0;
+}
+
+static void eat_selected(void) {
+  int kind = inv_kind_at(g.sel_slot);
+  if (!kind) { add_msg("没有选中物品"); return; }
+  const ItemDef *id = item_def(kind);
+  if (id->heal <= 0) { add_msg("%s 不能吃", id->name); return; }
+  g.inv[kind]--;
+  g.hp += id->heal; if (g.hp > 100) g.hp = 100;
+  g.hunger += id->satiety; if (g.hunger > 100) g.hunger = 100;
+  add_msg("吃下%s：生命+%d 饱食+%d", id->name, id->heal, id->satiety);
+  audio_sfx(SFX_EAT);
 }
 
 static void place_stone(void) {
@@ -903,7 +1082,8 @@ static void do_attack(void) {
   }
   if (!bt) return;
   const CreatureDef *cd = creature_def(bt->kind);
-  bt->hp -= 30;
+  int dmg = g.inv[I_WOOD_SWORD] > 0 ? 45 : 30;   /* 木剑加成 */
+  bt->hp -= dmg;
   audio_sfx(SFX_HIT);
   double dx = bt->x - g.px, dz = bt->z - g.pz;
   double l = hypot(dx, dz) + 0.001;
@@ -912,7 +1092,7 @@ static void do_attack(void) {
   if (bt->hp <= 0) {
     kill_entity(bt);
   } else {
-    add_msg("你重击了%s(-30)", cd->name);
+    add_msg("你重击了%s(-%d)", cd->name, dmg);
   }
 }
 
@@ -974,7 +1154,7 @@ static void game_input_key(int key, int is_down) {
   if (is_down) return;
 
   if (g.state == ST_PLAY) {
-    if (key == 'e' || key == 'E') pickup_nearby();
+    if (key == 'e' || key == 'E') pickup_or_chop();
     else if (key == 'f' || key == 'F') eat_food();
     else if (key == 'b' || key == 'B') place_stone();
     else if (key == VK_SPACE) do_attack();
@@ -1188,25 +1368,17 @@ static void draw_world3d(void) {
     }
   }
 
-  /* 树木（确定性散布；只画可见范围内） */
+  /* 树木（确定性散布；砍倒的不再绘制） */
   for (int j = 0; j < n; j++) {
     for (int i = 0; i < n; i++) {
       int gx = ox + i, gz = oz + j;
-      uint32_t hh = h2((uint32_t)gx, (uint32_t)gz, g.seed ^ 0x7EE5u);
-      float cx = (gx + 0.5f) * CELL, cz = (gz + 0.5f) * CELL;
-      float dx = cx - (float)g.px, dz = cz - (float)g.pz;
+      if (tree_cut(gx, gz)) continue;
+      double tx, tz;
+      float ts, ty;
+      if (!tree_in_cell(gx, gz, &tx, &tz, &ts, &ty)) continue;
+      float dx = (float)tx - (float)g.px, dz = (float)tz - (float)g.pz;
       if (dx * dx + dz * dz > (VIEW_R * 0.9f) * (VIEW_R * 0.9f)) continue;
-      float hgt = terrain_h(cx, cz);
-      if (hgt < WATER_Y + 0.55f) continue;
-      float m = moist(cx, cz);
-      int chance = 0;
-      if (hgt < 6.5f) chance = (m > 0.12f) ? 24 : 3;
-      if ((int)(hh % 100) >= chance) continue;
-      float jx = ((hh >> 8) & 0xFF) / 255.0f * (CELL * 0.6f) + CELL * 0.2f;
-      float jz = ((hh >> 16) & 0xFF) / 255.0f * (CELL * 0.6f) + CELL * 0.2f;
-      float ts = 0.75f + ((hh >> 24) & 0xFF) / 255.0f * 0.30f;
-      float ty = ((hh >> 4) & 1023) / 1023.0f * 6.2832f;
-      draw_tree(cx - CELL * 0.5f + jx, cz - CELL * 0.5f + jz, b, ts, ty);
+      draw_tree((float)tx, (float)tz, b, ts, ty);
     }
   }
 
@@ -1362,6 +1534,11 @@ static void draw_hud(void) {
     if (kinds[i] == I_BERRY)      { ir = 0.95f; ig = 0.36f; ib = 0.42f; }
     else if (kinds[i] == I_STICK) { ir = 0.66f; ig = 0.48f; ib = 0.30f; }
     else if (kinds[i] == I_STONE) { ir = 0.70f; ig = 0.74f; ib = 0.78f; }
+    else if (kinds[i] == I_WOOD)  { ir = 0.62f; ig = 0.42f; ib = 0.24f; }
+    else if (kinds[i] == I_SAPLING) { ir = 0.36f; ig = 0.78f; ib = 0.40f; }
+    else if (kinds[i] == I_WOOD_SWORD) { ir = 0.88f; ig = 0.90f; ib = 0.94f; }
+    else if (kinds[i] == I_STONE_AXE)  { ir = 0.72f; ig = 0.76f; ib = 0.80f; }
+    else if (kinds[i] == I_TORCH)      { ir = 1.00f; ig = 0.72f; ib = 0.30f; }
     else if (kinds[i] >= I_CUSTOM) { ir = 0.45f; ig = 0.86f; ib = 0.92f; }
     r_text_rgb(sx + 21, g.win_h - 34, 22, id->glyph, ir, ig, ib, 1);
     snprintf(buf, sizeof(buf), "%d", g.inv[kinds[i]]);
@@ -1370,7 +1547,7 @@ static void draw_hud(void) {
 
   /* 操作提示 + 消息栏（消息在提示行上方，避免重叠） */
   r_text_rgb(14, g.win_h - 72, 16,
-             "WASD 移动 · 鼠标 视角 · 空格 攻击 · E 拾取 · F 进食 · B 铺石 · I 背包 · M 模组 · H 帮助 · Esc 暂停",
+             "WASD 移动 · 空格 攻击 · E 拾取/砍树 · F 进食 · B 铺石 · I 背包 · M 模组 · H 帮助 · Esc 暂停",
              0.62f, 0.72f, 0.80f, 0);
   for (int i = 0; i < 4; i++) {
     if (g.msg_t[i] > 0) {
@@ -1389,15 +1566,22 @@ static void draw_panel_center(const char *title, float w, float h) {
 
 static void draw_title(void) {
   char buf[256];
+  /* 大字标题：双色层叠字——深青投影 + 青色主字 */
+  {
+    const float size = 84.0f;
+    const float x = g.win_w / 2 - r_text_width(size, "Word") * 0.5f;
+    r_text_rgb(x + size * 0.06f, 88 + size * 0.07f, size, "Word", 0.14f, 0.32f, 0.36f, 0);
+    r_text_rgb(x, 88, size, "Word", 0.40f, 0.85f, 0.92f, 0);
+  }
+  r_text_rgb(g.win_w / 2, 186, 16, "v" WORD_VERSION, 0.44f, 0.78f, 0.84f, 1);
   /* 标题下方的彩色分隔线（替代整块底色，避免压住文字） */
-  r_text_rgb(g.win_w / 2, 118, 76, "word", 0.42f, 0.86f, 0.96f, 1);
-  r_fill_rect_rgb(g.win_w / 2 - 120, 202, 240, 3, 0.30f, 0.74f, 0.84f);
-  r_text_rgb(g.win_w / 2, 216, 22, "— 第一人称 · 开放世界 · 模组支持 —", 0.76f, 0.86f, 0.92f, 1);
-  r_text_rgb(g.win_w / 2, 250, 14, "低模由 Blender 生成 · 音效实时合成 · 彩色界面", 0.58f, 0.66f, 0.74f, 1);
+  r_fill_rect_rgb(g.win_w / 2 - 120, 214, 240, 3, 0.30f, 0.74f, 0.84f);
+  r_text_rgb(g.win_w / 2, 228, 22, "— 第一人称 · 开放世界 · 模组支持 —", 0.76f, 0.86f, 0.92f, 1);
+  r_text_rgb(g.win_w / 2, 260, 14, "低模由 Blender 生成 · 音效实时合成 · 彩色界面", 0.58f, 0.66f, 0.74f, 1);
 
   snprintf(buf, sizeof(buf), "已装载 %d 个模组", (int)g.mods.size());
-  r_text_rgb(g.win_w / 2, 288, 15, buf, 0.52f, 0.76f, 0.78f, 1);
-  float my = 312;
+  r_text_rgb(g.win_w / 2, 294, 15, buf, 0.52f, 0.76f, 0.78f, 1);
+  float my = 316;
   for (auto &m : g.mods) {
     snprintf(buf, sizeof(buf), "· %s v%s%s", m.fn_name(),
              m.fn_version ? m.fn_version() : "?", m.enabled ? "" : " (停用)");
@@ -1453,27 +1637,32 @@ static void draw_overlays(void) {
     const char *lines[] = {
       "鼠标 … 环顾四周            WASD … 前后左右移动",
       "空格 / 左键 … 攻击前方敌对生物",
-      "E … 拾取附近物品           F … 吃下食物",
-      "B … 在脚下铺岩石           I … 背包",
-      "M … 模组管理               H … 帮助",
-      "Esc / P … 暂停（释放鼠标）",
+      "E … 拾取物品 / 对准树干砍树（3 下倒）",
+      "F … 吃下食物               B … 在脚下铺岩石",
+      "I … 背包 + 合成栏           M … 模组管理",
+      "H … 帮助                   Esc / P … 暂停（释放鼠标）",
+      "砍树掉落：木头 ×3、树苗 ×1、树枝 ×3",
+      "合成：木剑 2木+1枝 / 石斧 2石+1枝 / 火把 1木+1枝",
       "存档：暂停菜单 → 存档 / 读档（3 个手动槽）",
-      "黑夜狼群更凶，跑或战都由你。",
-      "把 .dylib / .so 模组放进 mods/ 即可安装。",
     };
     float y = g.win_h / 2 - 150;
     for (int i = 0; i < 9; i++)
       r_text_rgb(g.win_w / 2 - 240, y + i * 32, 16, lines[i], 0.78f, 0.86f, 0.92f, 0);
     if (ui_button(g.win_w / 2 - 75, g.win_h / 2 + 148, 150, 42, "关闭 (H)")) set_state(ST_PLAY);
   } else if (g.state == ST_INV) {
-    draw_panel_center("背包", 470, 390);
-    float y0 = g.win_h / 2 - 120;
+    float pw = 700, ph = 480;
+    draw_panel_center("背包", pw, ph);
+    float px0 = g.win_w / 2 - pw / 2, py0 = g.win_h / 2 - ph / 2;
+    float ytop = py0 + 46;
+
+    /* 左：物品格 */
     int idx = 0;
     for (auto &kv : g.inv) {
       if (kv.second <= 0) continue;
+      if (idx >= 12) break;
       const ItemDef *id = item_def(kv.first);
-      float sx = g.win_w / 2 - 186 + (idx % 4) * 96;
-      float sy = y0 + (idx / 4) * 76;
+      float sx = px0 + 14 + (idx % 4) * 92;
+      float sy = ytop + (idx / 4) * 76;
       int sel = (g.sel_slot == idx);
       r_fill_rect_rgb(sx, sy, 88, 66, sel ? 0.14f : 0.10f, sel ? 0.26f : 0.12f, sel ? 0.30f : 0.17f);
       r_fill_rect_rgb(sx, sy, 88, 1.4f, sel ? 0.55f : 0.30f, sel ? 0.88f : 0.40f, sel ? 0.92f : 0.50f);
@@ -1483,14 +1672,56 @@ static void draw_overlays(void) {
       r_text_rgb(sx + 10, sy + 10, 26, id->glyph, 0.94f, 0.90f, 0.72f, 0);
       snprintf(buf, sizeof(buf), "%s ×%d", id->name, kv.second);
       r_text_rgb(sx + 44, sy + 10, 15, buf, 0.86f, 0.90f, 0.94f, 0);
-      if (id->heal > 0) r_text_rgb(sx + 44, sy + 38, 12, "可食用", 0.52f, 0.80f, 0.60f, 0);
-      if (kv.first == I_STONE) r_text_rgb(sx + 44, sy + 38, 12, "B 放置", 0.55f, 0.74f, 0.88f, 0);
+      const char *hint = nullptr;
+      if (id->heal > 0) hint = "可食用";
+      else if (kv.first == I_STONE) hint = "B 放置";
+      else if (kv.first == I_WOOD) hint = "合成材料";
+      else if (kv.first == I_SAPLING) hint = "可种下";
+      else if (kv.first == I_WOOD_SWORD) hint = "攻击 +15";
+      else if (kv.first == I_STONE_AXE) hint = "砍树一击";
+      else if (kv.first == I_TORCH) hint = "夜间照明";
+      if (hint) r_text_rgb(sx + 44, sy + 38, 12, hint, 0.55f, 0.78f, 0.70f, 0);
       if (ui_hit(sx, sy, 88, 66)) g.sel_slot = idx;
       idx++;
     }
-    float by = g.win_h / 2 + 132;
-    if (ui_button(g.win_w / 2 - 170, by, 160, 42, "食用选中")) dump_click();
-    if (ui_button(g.win_w / 2 + 10, by, 160, 42, "关闭 (I)")) set_state(ST_PLAY);
+    if (idx == 0)
+      r_text_rgb(px0 + 180, ytop + 80, 16, "背包是空的",
+                 0.62f, 0.70f, 0.78f, 1);
+
+    /* 中间分隔线 */
+    r_fill_rect_rgb(px0 + 392, ytop - 4, 1.4f, ph - 96, 0.26f, 0.34f, 0.40f);
+
+    /* 右：合成栏 */
+    float rx = px0 + 412;
+    r_text_rgb(rx, ytop, 18, "合成栏", 0.60f, 0.88f, 0.94f, 0);
+    for (int i = 0; i < RECIPE_N; i++) {
+      const Recipe &r = RECIPES[i];
+      float ry = ytop + 34 + i * 74;
+      snprintf(buf, sizeof(buf), "%s ×%d", r.name, r.out_n);
+      r_text_rgb(rx, ry, 17, buf, 0.90f, 0.94f, 0.98f, 0);
+      const ItemDef *ia = item_def(r.a);
+      if (r.b) {
+        const ItemDef *ib = item_def(r.b);
+        snprintf(buf, sizeof(buf), "%s×%d + %s×%d", ia->name, r.na, ib->name, r.nb);
+      } else {
+        snprintf(buf, sizeof(buf), "%s×%d", ia->name, r.na);
+      }
+      r_text_rgb(rx, ry + 22, 13, buf, 0.68f, 0.76f, 0.82f, 0);
+      r_text_rgb(rx, ry + 40, 12, r.desc, 0.52f, 0.74f, 0.66f, 0);
+      if (recipe_ok(r)) {
+        if (ui_button(rx + 168, ry + 2, 78, 34, "合成")) craft(i);
+      } else {
+        r_text_rgb(rx + 172, ry + 12, 13, "材料不足", 0.62f, 0.42f, 0.42f, 0);
+      }
+    }
+
+    /* 底部按钮 */
+    float by = py0 + ph - 58;
+    if (ui_button(px0 + 24, by, 150, 40, "食用选中")) eat_selected();
+    if (ui_button(px0 + pw - 174, by, 150, 40, "关闭 (I)")) set_state(ST_PLAY);
+    r_text_rgb(px0 + pw / 2, py0 + ph - 32, 13,
+               "砍树得木头/树苗/树枝 · 按 I 关闭",
+               0.50f, 0.58f, 0.66f, 1);
   } else if (g.state == ST_MODS) {
     draw_panel_center("模组管理", 560, 430);
     float y = g.win_h / 2 - 160;
@@ -1582,27 +1813,6 @@ static void draw_overlays(void) {
     if (ui_button_hc(bx, by + 60, 220, 48, "回到标题")) {
       set_state(ST_TITLE);
     }
-  }
-}
-
-static void dump_click(void) {
-  int idx = 0;
-  for (auto &kv : g.inv) {
-    if (kv.second <= 0) continue;
-    if (idx == g.sel_slot) {
-      const ItemDef *id = item_def(kv.first);
-      if (id->heal > 0) {
-        kv.second--;
-        g.hp += id->heal; if (g.hp > 100) g.hp = 100;
-        g.hunger += id->satiety; if (g.hunger > 100) g.hunger = 100;
-        add_msg("吃下%s：生命+%d 饱食+%d", id->name, id->heal, id->satiety);
-        audio_sfx(SFX_EAT);
-      } else {
-        add_msg("%s 不能吃", id->name);
-      }
-      break;
-    }
-    idx++;
   }
 }
 
@@ -1887,6 +2097,8 @@ static void save_slot(int slot) {
   for (auto &kv : g.inv) fprintf(f, "%d %d\n", kv.first, kv.second);
   fprintf(f, "%d\n", (int)g.overrides.size());
   for (auto &kv : g.overrides) fprintf(f, "%lld %d\n", kv.first, kv.second);
+  fprintf(f, "%d\n", (int)g.tree_hits.size());
+  for (auto &kv : g.tree_hits) fprintf(f, "%lld %d\n", kv.first, kv.second);
   fclose(f);
   if (slot == 0) add_msg("已自动存档");
   else add_msg("已保存到槽位 %d", slot);
@@ -1922,6 +2134,14 @@ static void load_slot(int slot) {
     for (int i = 0; i < n; i++) {
       long long k; int v;
       if (fscanf(f, "%lld %d", &k, &v) == 2) g.overrides[k] = v;
+    }
+  }
+  /* 旧存档没有树木段，读不到就保持空表 */
+  if (fscanf(f, "%d", &n) == 1) {
+    g.tree_hits.clear();
+    for (int i = 0; i < n; i++) {
+      long long k; int v;
+      if (fscanf(f, "%lld %d", &k, &v) == 2) g.tree_hits[k] = v;
     }
   }
   fclose(f);
@@ -2027,6 +2247,51 @@ static int selftest(void) {
   printf("terrain: origin_h=%.2f water=%d biome=%s\n",
          terrain_h(0, 0), terrain_h(0, 0) < WATER_Y,
          biome_name((float)g.px, (float)g.pz));
+
+  /* 砍树自测：找一棵树，站到它旁边朝它砍 3 下 */
+  double tx = 0, tz = 0;
+  int found = 0;
+  int cx = (int)floor(g.px / CELL), cz = (int)floor(g.pz / CELL);
+  for (int r = 0; r <= 12 && !found; r++) {
+    for (int dz = -r; dz <= r && !found; dz++) {
+      for (int dx = -r; dx <= r && !found; dx++) {
+        if (tree_in_cell(cx + dx, cz + dz, &tx, &tz, nullptr, nullptr)) found = 1;
+      }
+    }
+  }
+  int chop_ok = 0;
+  if (found) {
+    g.px = tx - 2.0;
+    g.pz = tz;
+    g.yaw = atan2(tx - g.px, -(tz - g.pz));
+    int w0 = 0, s0 = 0, t0 = 0;
+    for (auto &it : g.items) {
+      if (it.kind == I_WOOD) w0++;
+      if (it.kind == I_SAPLING) s0++;
+      if (it.kind == I_STICK) t0++;
+    }
+    for (int i = 0; i < 3; i++) { g.atk_cd = 0; chop_tree(); }
+    int w1 = 0, s1 = 0, t1 = 0;
+    for (auto &it : g.items) {
+      if (it.kind == I_WOOD) w1++;
+      if (it.kind == I_SAPLING) s1++;
+      if (it.kind == I_STICK) t1++;
+    }
+    chop_ok = (w1 - w0 == 3 && s1 - s0 == 1 && t1 - t0 == 3);
+    printf("CHOP-TEST: %s (wood+%d sapling+%d stick+%d)\n",
+           chop_ok ? "PASS" : "FAIL", w1 - w0, s1 - s0, t1 - t0);
+  } else {
+    printf("CHOP-TEST: FAIL (找不到树)\n");
+  }
+
+  /* 合成自测：2 木头 + 1 树枝 → 木剑 */
+  int sword0 = g.inv[I_WOOD_SWORD];
+  g.inv[I_WOOD] = 2;
+  g.inv[I_STICK] = 1;
+  craft(0);
+  printf("CRAFT-TEST: %s (wood=%d stick=%d sword=%d)\n",
+         g.inv[I_WOOD_SWORD] - sword0 == 1 ? "PASS" : "FAIL",
+         g.inv[I_WOOD], g.inv[I_STICK], g.inv[I_WOOD_SWORD]);
   return 0;
 }
 
@@ -2069,7 +2334,7 @@ int main(int argc, char **argv) {
   wcb.on_scroll     = cb_scroll;
   wcb.on_focus      = cb_focus;
 
-  if (!win_open(1280, 800, "word — 3D 开放世界", &wcb)) {
+  if (!win_open(1280, 800, "word 1.0.0 — 3D 开放世界", &wcb)) {
     printf("无法打开窗口。\n");
     return 1;
   }
