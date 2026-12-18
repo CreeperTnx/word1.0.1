@@ -42,7 +42,7 @@
 #define MAX_ITEMS   200
 #define MAP_PANEL_W 150.0
 #define SAVE_SLOTS  4        /* 槽 0 = 自动存档，1..3 = 手动槽 */
-#define WORD_VERSION "1.0.0" /* 正式版版本号 */
+#define WORD_VERSION "1.0.1" /* 正式版版本号 */
 
 #define EYE_H       1.68f    /* 眼睛离地高度 */
 #define WATER_Y     (-1.0f)  /* 水面高度（世界单位） */
@@ -2334,7 +2334,7 @@ int main(int argc, char **argv) {
   wcb.on_scroll     = cb_scroll;
   wcb.on_focus      = cb_focus;
 
-  if (!win_open(1280, 800, "word 1.0.0 — 3D 开放世界", &wcb)) {
+  if (!win_open(1280, 800, "word 1.0.1 — 3D 开放世界", &wcb)) {
     printf("无法打开窗口。\n");
     return 1;
   }
