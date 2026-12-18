@@ -37,6 +37,10 @@ float r_text_rgb(float x, float y, float size_px, const char *utf8,
                  float r, float g, float b, int center_x);
 float r_text_width(float size_px, const char *utf8);
 
+/* 图片占位：加载 PNG/JPG，返回图片 id（1 起），0 = 读取失败 */
+int  r_image_load(const char *path);
+void r_image_draw(int id, float x, float y, float w, float h);
+
 /* ============================ 3D 渲染 ============================
  * 传统管线透视投影 + 程序化几何体（零模型资产）。
  * 世界坐标：x 向右、y 向上、z 向后；yaw=0 时朝 -z 看，pitch>0 抬头。

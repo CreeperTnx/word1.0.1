@@ -1574,6 +1574,25 @@ static void draw_title(void) {
     r_text_rgb(x, 88, size, "Word", 0.40f, 0.85f, 0.92f, 0);
   }
   r_text_rgb(g.win_w / 2, 186, 16, "v" WORD_VERSION, 0.44f, 0.78f, 0.84f, 1);
+
+  /* 图片占位符：有 assets/placeholder.png 就贴原图，没有就用同样的多语言占位文字 */
+  {
+    static int ph_tex = -1;
+    if (ph_tex < 0) ph_tex = r_image_load("assets/placeholder.png");
+    float bx = 26, by = 42, bs = 170;
+    r_fill_rect_rgb(bx - 5, by - 5, bs + 10, bs + 34, 0.10f, 0.13f, 0.17f);
+    if (ph_tex > 0) {
+      r_image_draw(ph_tex, bx, by, bs, bs);
+    } else {
+      r_fill_rect_rgb(bx, by, bs, bs, 0.03f, 0.03f, 0.03f);
+      r_text_rgb(bx + bs / 2, by + 14, 20, "这是一个占位符", 0.94f, 0.94f, 0.94f, 1);
+      r_text_rgb(bx + bs / 2, by + 48, 13, "This is a placeholder", 0.88f, 0.88f, 0.88f, 1);
+      r_text_rgb(bx + bs / 2, by + 72, 12, "これはプレースホルダーです", 0.88f, 0.88f, 0.88f, 1);
+      r_text_rgb(bx + bs / 2, by + 94, 12, "이것은 자리 표시자입니다", 0.88f, 0.88f, 0.88f, 1);
+      r_text_rgb(bx + bs / 2, by + 116, 12, "Ĉi tio estas lokotenilo.", 0.88f, 0.88f, 0.88f, 1);
+    }
+    r_text_rgb(bx + bs / 2, by + bs + 10, 12, "图片占位符", 0.58f, 0.66f, 0.74f, 1);
+  }
   /* 标题下方的彩色分隔线（替代整块底色，避免压住文字） */
   r_fill_rect_rgb(g.win_w / 2 - 120, 214, 240, 3, 0.30f, 0.74f, 0.84f);
   r_text_rgb(g.win_w / 2, 228, 22, "— 第一人称 · 开放世界 · 模组支持 —", 0.76f, 0.86f, 0.92f, 1);

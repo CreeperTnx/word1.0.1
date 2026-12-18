@@ -7,6 +7,7 @@
 
 #import <OpenGL/gl.h>
 #import <CoreText/CoreText.h>
+#import <ImageIO/ImageIO.h>
 #import <Cocoa/Cocoa.h>
 
 #include <cmath>
@@ -302,6 +303,63 @@ float r_text_width(float size_px, const char *utf8) {
     w += g->advance * (float)CELL_SZ * sc;
   }
   return w;
+}
+
+/* ============================ 图片占位 ============================ */
+
+struct ImageTex { GLuint tex; int w, h; };
+static std::vector<ImageTex> g_images;
+
+int r_image_load(const char *path) {
+  if (!path || !*path) return 0;
+  CFStringRef cs = CFStringCreateWithCString(kCFAllocatorDefault, path, kCFStringEncodingUTF8);
+  if (!cs) return 0;
+  CFURLRef url = CFURLCreateWithFileSystemPath(kCFAllocatorDefault, cs, kCFURLPOSIXPathStyle, false);
+  CFRelease(cs);
+  if (!url) return 0;
+  CGImageSourceRef src = CGImageSourceCreateWithURL(url, nullptr);
+  CFRelease(url);
+  if (!src) return 0;
+  CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
+  CFRelease(src);
+  if (!img) return 0;
+
+  size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
+  if (w == 0 || h == 0) { CGImageRelease(img); return 0; }
+  std::vector<unsigned char> px(w * h * 4);
+  CGContextRef ctx = CGBitmapContextCreate(px.data(), w, h, 8, w * 4, g_cs,
+                                           kCGImageAlphaPremultipliedLast);
+  if (!ctx) { CGImageRelease(img); return 0; }
+  CGContextDrawImage(ctx, CGRectMake(0, 0, (double)w, (double)h), img);
+  CGContextRelease(ctx);
+  CGImageRelease(img);
+
+  GLuint tex = 0;
+  glGenTextures(1, &tex);
+  glBindTexture(GL_TEXTURE_2D, tex);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)w, (GLsizei)h, 0,
+               GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+
+  g_images.push_back({tex, (int)w, (int)h});
+  return (int)g_images.size();
+}
+
+void r_image_draw(int id, float x, float y, float w, float h) {
+  if (id <= 0 || id > (int)g_images.size()) return;
+  glEnable(GL_TEXTURE_2D);
+  glBindTexture(GL_TEXTURE_2D, g_images[id - 1].tex);
+  glColor4f(1, 1, 1, 1);
+  glBegin(GL_QUADS);
+  glTexCoord2f(0, 0); glVertex2f(x, y);
+  glTexCoord2f(1, 0); glVertex2f(x + w, y);
+  glTexCoord2f(1, 1); glVertex2f(x + w, y + h);
+  glTexCoord2f(0, 1); glVertex2f(x, y + h);
+  glEnd();
+  glBindTexture(GL_TEXTURE_2D, g_atlas_tex);
 }
 
 /* ============================ 3D 渲染 ============================ */
